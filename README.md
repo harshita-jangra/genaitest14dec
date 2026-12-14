@@ -1,12 +1,41 @@
 # NovaPay HR Policy Assistant
 
-Corporate HR, Compensation & Benefits Policy Assistant powered by Retrieval-Augmented Generation (RAG) over the official **NovaPay Global Human Resources, Compensation & Benefits Manual** (`data/novapay_global_hr_manual_50p.pdf`).
+## Project Introduction
 
-The system strictly answers using only the indexed PDF content and returns `[not found]` when supporting evidence is unavailable.
+**NovaPay HR Policy Assistant** is a Retrieval-Augmented Generation (RAG) system built for corporate HR, compensation, and benefits policy lookup. It answers employee and compliance questions strictly from the official 50-page **NovaPay Global Human Resources, Compensation & Benefits Manual** (`data/novapay_global_hr_manual_50p.pdf`) and returns `[not found]` whenever supporting evidence is absent from the document.
 
 ---
 
-## Architecture Diagram
+## Problem Statement
+
+Enterprise HR policy manuals are lengthy and span multiple chapters covering employment grades, ESOPs, travel reimbursement caps, and leave entitlements. Manual lookup is slow, while general-purpose LLMs risk hallucinating corporate policies or mixing external assumptions with internal rules. A grounded RAG assistant is needed to retrieve exact policy clauses, cite page and chunk references, and refuse out-of-scope queries reliably.
+
+---
+
+## Objectives
+
+1. Ingest the 50-page NovaPay HR manual (`novapay_global_hr_manual_50p.pdf`) while preserving 1-based page numbers.
+2. Split extracted text into 800-character chunks with 150-character overlap and unique `page_<p>_chunk_<c>` IDs.
+3. Generate 384-dimensional dense embeddings using `sentence-transformers/all-MiniLM-L6-v2` and persist them in `chroma_db/` without redundant re-embedding.
+4. Implement `answer(question: str) -> dict` in `rag_pipeline.py` with strict PDF-only grounding, source citations, and exact `[not found]` fallback.
+5. Provide a clean Streamlit web interface (`app.py`) and automated `pytest` verification (`tests/test_rag.py`).
+
+---
+
+## Technology Stack
+
+- **Language**: Python 3.14
+- **PDF Parsing**: `pypdf`
+- **Embeddings**: `sentence-transformers/all-MiniLM-L6-v2`
+- **Vector Database**: `chromadb` (persistent local storage in `chroma_db/`)
+- **UI**: `streamlit`
+- **Optional LLM Synthesis**: `google-genai` (optional; reads `GEMINI_API_KEY` from `.env` if provided; the system runs fully offline with deterministic extractive grounding when no key is set)
+- **Environment Management**: `python-dotenv`
+- **Testing**: `pytest`
+
+---
+
+## RAG Architecture Diagram
 
 ```mermaid
 flowchart LR
@@ -25,31 +54,29 @@ flowchart LR
 
 ---
 
-## RAG Workflow
+## Component Explanations
 
-1. **PDF Ingestion (`ingest.py`)**: Extracts text from all 50 pages of `data/novapay_global_hr_manual_50p.pdf` while preserving 1-based page numbers.
-2. **Chunking**: Splits each page into 800-character chunks with 150-character overlap and assigns deterministic unique IDs (`page_<page>_chunk_<idx>`).
-3. **Embeddings**: Encodes chunks into 384-dimensional normalized vectors using `sentence-transformers/all-MiniLM-L6-v2`.
-4. **ChromaDB Persistence**: Stores documents, embeddings, page metadata, and chunk IDs in `chroma_db/` with an `ingest_manifest.json` SHA-256 fingerprint so embeddings are not regenerated unless the PDF or ingestion configuration changes.
-5. **Retrieval & Evidence Check (`rag_pipeline.py`)**: Queries ChromaDB using cosine similarity, computes combined semantic + lexical coverage scores, and verifies evidence thresholds.
-6. **Grounded Answer Generation**: Uses extractive sentence scoring (or optional Google Gemini API via `GEMINI_API_KEY` in `.env`) strictly constrained to retrieved chunks; returns `[not found]` with empty sources when evidence is absent.
+### PDF Ingestion (`ingest.py`)
+`extract_pages()` uses `pypdf.PdfReader` to read all 50 pages of `data/novapay_global_hr_manual_50p.pdf`, preserving 1-based page numbers (`page: 1..50`). `ingest_pdf()` computes a SHA-256 hash of the PDF and compares it with `chroma_db/ingest_manifest.json` so embeddings are not regenerated when the PDF and configuration are unchanged.
 
----
+### Chunking
+`chunk_pages()` splits each page's text into **800-character** chunks with **150-character** overlap (step size = 650 characters). Each chunk receives a deterministic ID (`page_<page>_chunk_<idx>`, e.g., `page_11_chunk_1`) and metadata (`page`, `chunk_index`, `chunk_id`, `source`), yielding **147 chunks** across the 50 pages.
 
-## Technology Stack
+### Embeddings
+`load_sentence_transformer()` loads `sentence-transformers/all-MiniLM-L6-v2` (from local cache when available) and encodes chunks and queries into L2-normalized 384-dimensional vectors.
 
-- **Language**: Python 3.14
-- **PDF Parsing**: `pypdf`
-- **Embeddings**: `sentence-transformers/all-MiniLM-L6-v2`
-- **Vector Database**: `chromadb` (persistent local storage in `chroma_db/`)
-- **UI**: `streamlit`
-- **Optional LLM**: `google-genai` (configured via `.env` `GEMINI_API_KEY`; offline extractive mode works without any API key)
-- **Configuration**: `python-dotenv`
-- **Testing**: `pytest`
+### ChromaDB
+`chromadb.PersistentClient(path="chroma_db")` stores the `novapay_hr_policy` collection on disk using cosine distance (`hnsw:space: cosine`), persisting chunk texts, embeddings, metadata, and IDs across restarts.
+
+### Retrieval Workflow (`rag_pipeline.py`)
+1. The query is embedded with `all-MiniLM-L6-v2` and matched against ChromaDB (`top_k=8`).
+2. Each candidate chunk is scored using cosine similarity (`1 - distance`) and stopword-filtered lexical coverage.
+3. Relevance thresholds (`similarity >= 0.38`, `lexical_coverage >= 0.30`, `matched_count >= 2`) filter out unsupported matches.
+4. Sentence-level scoring extracts the most relevant grounded sentences (and optionally refines phrasing via Gemini if `GEMINI_API_KEY` is set in `.env`), returning `[not found]` with `sources: []` if evidence is missing.
 
 ---
 
-## Required `answer` Function
+## Required `answer()` Function
 
 Implemented in `rag_pipeline.py`:
 
@@ -68,15 +95,24 @@ def answer(question: str) -> dict:
 
 ## Installation & Execution Commands
 
+### Installation
 ```bash
 pip install -r requirements.txt
+```
+
+### Execution
+```bash
+# 1. Ingest PDF into ChromaDB (skips if already indexed and unchanged)
 python ingest.py
+
+# 2. Run the 5 assessment questions and save assessment_results.json
 python main.py
+
+# 3. Launch the Streamlit web UI
 streamlit run app.py
 ```
 
-Run tests:
-
+### Run Automated Tests
 ```bash
 pytest -v tests/test_rag.py
 ```
@@ -85,7 +121,7 @@ pytest -v tests/test_rag.py
 
 ## Assessment Questions & Actual Results
 
-All five questions were executed against `data/novapay_global_hr_manual_50p.pdf` (50 pages, 147 indexed chunks) via `python main.py`:
+All five questions were executed directly against `data/novapay_global_hr_manual_50p.pdf` (50 pages, 147 indexed chunks) via `python main.py` and saved in `assessment_results.json`:
 
 | ID | Question | Actual Generated Answer | Source References | Expected vs Actual |
 |---|---|---|---|---|
@@ -97,11 +133,11 @@ All five questions were executed against `data/novapay_global_hr_manual_50p.pdf`
 
 ---
 
-## Screenshot
+## Screenshots
 
-Streamlit UI screenshot captured at:
+![NovaPay HR Policy Assistant Streamlit UI](screenshots/streamlit_app.png)
 
-`screenshots/streamlit_app.png`
+Screenshot file: `screenshots/streamlit_app.png`
 
 ---
 
@@ -117,4 +153,4 @@ Executed `pytest -v tests/test_rag.py`:
 - `test_not_found_handling`: **PASSED**
 - `test_five_assessment_questions`: **PASSED**
 
-Result: **7 passed in 4.39s**.
+Result: **7 passed**.
